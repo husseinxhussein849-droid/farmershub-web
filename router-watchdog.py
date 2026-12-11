@@ -266,6 +266,14 @@ def read_usage(j, verbose=False):
         if verbose:
             print(m, '->', st, json.dumps(res['methods'][m]['result'], ensure_ascii=False)[:200])
     res['values'] = numbers(res['methods'], {})
+    # إحصائيات الواجهات: بتورينا الداتا اللي عدت على LAN (السيرفر) وعلى الواي فاي
+    res['interfaces'] = {}
+    for m in ('GetLanStatistics', 'GetWlanStatistics'):
+        st2, r2 = j.call(m)
+        if isinstance(r2, dict) and 'result' in r2:
+            res['interfaces'][m] = r2['result']
+        if verbose:
+            print(m, '->', st2, json.dumps(res['interfaces'].get(m), ensure_ascii=False)[:200])
     return res
 
 def probe(j, verbose=True):
@@ -447,6 +455,7 @@ def main():
     usage_delta = None
     usage_at = None
     clients = None
+    interfaces = None
     while True:
         ok = internet_ok()
         if ok:
@@ -492,6 +501,7 @@ def main():
                     stc, rc = jj.call('GetConnectedDeviceList')
                     if isinstance(rc, dict) and 'result' in rc:
                         clients = rc['result']
+                    interfaces = u.get('interfaces') or {}
                 except Exception as ex:
                     log('usage error: %s' % ex)
             last_usage = now
@@ -514,6 +524,7 @@ def main():
             'usage_prev': usage_prev,
             'usage_delta': usage_delta,
             'clients': clients,
+            'interfaces': interfaces,
         })
         time.sleep(60)
 

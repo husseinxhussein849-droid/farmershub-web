@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# تثبيت مراقب راوتر Flybox على سيرفر المحل:
+# تثبيت/تحديث مراقب راوتر Flybox على سيرفر المحل:
 #   curl -fsSL https://web.altaharer.tech/install-router-watchdog.sh | sudo bash
+# إعادة تشغيل نفس السطر آمنة: لو الإعدادات موجودة مش هيسأل تاني.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "شغّله بـsudo"; exit 1; }
@@ -8,28 +9,48 @@ set -euo pipefail
 SCRIPT_URL="https://web.altaharer.tech/router-watchdog.py"
 DEST="/usr/local/bin/router-watchdog.py"
 ENVD="/etc/router-watchdog"
-STATUS_FILE="/var/www/plant-disease/uploads/fh-wd-74a6f63c021019c6.json"
+ENVF="$ENVD/env"
+UPDIR="/var/www/plant-disease/uploads"
+STATUS_FILE="$UPDIR/fh-wd-74a6f63c021019c6.json"
+DISCOVER_FILE="$UPDIR/fh-wd-74a6f63c021019c6-discover.json"
 
-echo "== تحميل السكربت"
+echo "== تحديث السكربت"
 curl -fsSL "$SCRIPT_URL" -o "$DEST"
 chmod 755 "$DEST"
-
-echo "== بيانات الراوتر (من الطرفية مباشرة)"
-read -rp "اسم مستخدم الراوتر [admin]: " RU < /dev/tty || true
-RU="${RU:-admin}"
-read -rsp "كلمة مرور الراوتر: " RP < /dev/tty
-echo
+mkdir -p "$UPDIR"
 
 umask 077
 mkdir -p "$ENVD"
-{
-  echo "ROUTER=http://192.168.1.1"
-  echo "ROUTER_USER=$RU"
-  echo "ROUTER_PASS=$RP"
-  echo "STATUS_FILE=$STATUS_FILE"
-} > "$ENVD/env"
-chmod 600 "$ENVD/env"
-unset RP
+if [ -s "$ENVF" ]; then
+  echo "== الإعدادات موجودة، مش هنسأل عن بيانات الراوتر"
+  RU="$(sed -n 's/^ROUTER_USER=//p' "$ENVF" | head -1)"
+  echo "   المستخدم الحالي: ${RU:-(فاضي)}"
+else
+  echo "== بيانات الراوتر (من الطرفية مباشرة، كلمة السر مش بتظهر)"
+  if [ ! -r /dev/tty ]; then
+    echo "محتاج طرفية تفاعلية. شغّل السطر من SSH عادي مش من سكربت." >&2
+    exit 1
+  fi
+  RU="${ROUTER_USER:-}"
+  if [ -z "$RU" ]; then
+    read -rp "اسم مستخدم الراوتر [admin]: " RU < /dev/tty || true
+  fi
+  RU="${RU:-admin}"
+  RP="${ROUTER_PASS:-}"
+  if [ -z "$RP" ]; then
+    read -rsp "كلمة مرور الراوتر: " RP < /dev/tty
+    echo
+  fi
+  {
+    echo "ROUTER=http://192.168.1.1"
+    echo "ROUTER_USER=$RU"
+    echo "ROUTER_PASS=$RP"
+    echo "STATUS_FILE=$STATUS_FILE"
+    echo "DISCOVER_FILE=$DISCOVER_FILE"
+  } > "$ENVF"
+  unset RP
+fi
+chmod 600 "$ENVF"
 
 echo "== خدمة systemd"
 cat > /etc/systemd/system/router-watchdog.service <<'UNIT'
@@ -45,15 +66,19 @@ RestartSec=30
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable --now router-watchdog
+systemctl enable router-watchdog >/dev/null 2>&1 || true
+systemctl restart router-watchdog
 sleep 2
 
-echo "== فحص الواجهة (بدون إعادة تشغيل)"
-python3 "$DEST" probe || true
+echo "== اكتشاف واجهة الراوتر (قراءة فقط، مفيش إعادة تشغيل)"
+python3 "$DEST" discover || true
+echo "== تجربة الدخول وقراءة الاستهلاك"
+python3 "$DEST" usage || true
 
 echo
-echo "== تم التثبيت"
-echo "الحالة:  systemctl status router-watchdog --no-pager"
-echo "اللوج:   tail -f /var/log/router-watchdog.log"
-echo "استهلاك: sudo python3 $DEST usage"
-echo "ملف الحالة: $STATUS_FILE"
+echo "== تم"
+echo "اللوج:      tail -f /var/log/router-watchdog.log"
+echo "الحالة:     sudo python3 $DEST probe"
+echo "الاستهلاك:  sudo python3 $DEST usage"
+echo "ملف الحالة: https://api.altaharer.tech/uploads/$(basename "$STATUS_FILE")"
+echo "تقرير الاكتشاف: https://api.altaharer.tech/uploads/$(basename "$DISCOVER_FILE")"

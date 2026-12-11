@@ -60,10 +60,16 @@ class Client:
             body = urllib.parse.urlencode(data).encode()
             headers['Content-Type'] = 'application/x-www-form-urlencoded'
         r = urllib.request.Request(url, data=body, headers=headers)
+        self.last_headers = {}
         try:
             with self.op.open(r, timeout=timeout) as resp:
+                self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
                 return resp.status, resp.geturl(), resp.read().decode('utf-8', 'replace')
         except urllib.error.HTTPError as e:
+            try:
+                self.last_headers = {k.lower(): v for k, v in e.headers.items()}
+            except Exception:
+                pass
             return e.code, url, e.read().decode('utf-8', 'replace')
         except Exception as e:
             return 0, url, 'ERR %s' % e
@@ -106,7 +112,54 @@ def candidates(html, base):
             seen.add(u); uniq.append(u)
     return uniq
 
+WORKING_USER = {'name': None}
+
+def remember_user(u):
+    """يحفظ اسم المستخدم اللي نجح في الإعدادات، عشان المحاولات الجاية تبقى صح."""
+    try:
+        lines = open(ENVF).read().splitlines()
+    except Exception:
+        return
+    out, done = [], False
+    for line in lines:
+        if line.startswith('ROUTER_USER='):
+            out.append('ROUTER_USER=' + u)
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append('ROUTER_USER=' + u)
+    try:
+        tmp = ENVF + '.tmp'
+        with open(tmp, 'w') as f:
+            f.write('\n'.join(out) + '\n')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ENVF)
+        log('saved working router user %r to %s' % (u, ENVF))
+    except Exception as ex:
+        log('could not save working user: %s' % ex)
+
 def login(c, user, pwd, verbose=False):
+    """بيجرب المستخدم اللي في الإعدادات، وبعده admin، ويحفظ اللي نجح."""
+    tried = []
+    for u in [WORKING_USER['name'], user, 'admin']:
+        if not u or u in tried:
+            continue
+        tried.append(u)
+        home = _login_try(c, u, pwd, verbose)
+        if home is not None:
+            if WORKING_USER['name'] != u:
+                log('login OK as %r' % u)
+                if user and u != user:
+                    remember_user(u)
+            WORKING_USER['name'] = u
+            return home
+        if verbose:
+            print('login attempt as %r failed' % u)
+    log('login failed for users %s' % tried)
+    return None
+
+def _login_try(c, user, pwd, verbose=False):
     st, url, html = c.req('/')
     forms = find_form(html)
     if verbose:
@@ -178,7 +231,15 @@ KEYS = ['TotalUsage', 'CurrentMonthDownload', 'CurrentMonthUpload', 'MonthUsage'
 def usage(c, save=True, verbose=False):
     """بيقرأ صفحة استهلاك البيانات ويطلع الأرقام اللي فيها."""
     found = {}
-    for path in USAGE_PATHS:
+    paths = list(USAGE_PATHS)
+    try:
+        rep = json.load(open(_discover_file()))
+        for cand in rep.get('usage_candidates', [])[:8]:
+            if cand['path'] not in paths:
+                paths.append(cand['path'])
+    except Exception:
+        pass
+    for path in paths:
         st, url, body = c.req(path)
         if verbose:
             print('USAGE', path, '->', st, len(body))
@@ -196,6 +257,162 @@ def usage(c, save=True, verbose=False):
             if m:
                 summary[k] = m.group(1)
     return {'paths': list(found), 'values': summary}
+
+ENDPOINT_RE = re.compile(r'''["'`]((?:https?://[^"'`\s]*?)?/(?:api|goform|cgi-bin|asp|reqproc|ws|ajax|cgi|xml|json)[^"'`\s]{0,90})["'`]''')
+PATH_RE = re.compile(r'''["'`](/[A-Za-z0-9_\-./]{2,70})["'`]''')
+KW = ['login', 'Login', 'signin', 'password', 'passwd', 'reboot', 'restart', 'Reboot',
+      'statistic', 'traffic', 'usage', 'flow', 'quota', 'month', 'csrf', 'token', 'session']
+
+def _discover_file():
+    e = env()
+    if e.get('DISCOVER_FILE'):
+        return e['DISCOVER_FILE']
+    st = e.get('STATUS_FILE', '')
+    if st.endswith('.json'):
+        return st[:-5] + '-discover.json'
+    return ''
+
+def _assets(html):
+    out = []
+    for m in re.finditer(r'<script[^>]+src=["\']([^"\']+)["\']', html, re.I):
+        out.append(m.group(1))
+    for m in re.finditer(r'<link[^>]+href=["\']([^"\']+\.(?:js|css))["\']', html, re.I):
+        out.append(m.group(1))
+    inline = []
+    for m in re.finditer(r'<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>', html, re.I | re.S):
+        if len(m.group(1)) > 20:
+            inline.append(m.group(1))
+    seen, uniq = set(), []
+    for u in out:
+        if u not in seen:
+            seen.add(u)
+            uniq.append(u)
+    return uniq[:15], inline
+
+def discover(c, user, pwd, verbose=True):
+    """اكتشاف واجهة الراوتر: يقرأ الـHTML والملفات اللي فيها، ويطلع المسارات
+    اللي بيسيبها الـJS، ويجرب دخول JSON، ويكتب كل حاجة في ملف JSON منشور.
+    قراءة فقط: مفيش أي إعادة تشغيل هنا."""
+    rep = {'when': time.strftime('%Y-%m-%d %H:%M:%S'), 'router': c.base,
+           'configured_user': user, 'assets': [], 'endpoints': [], 'login_attempts': [],
+           'reboot_candidates': [], 'usage_candidates': [], 'keyword_contexts': {},
+           'notes': []}
+    st, url, html = c.req('/index.html')
+    shell_len = len(html)
+    t = re.search(r'<title[^>]*>(.*?)</title>', html, re.I | re.S)
+    rep['shell'] = {'status': st, 'url': url, 'bytes': shell_len,
+                    'title': (t.group(1).strip() if t else ''),
+                    'server': c.last_headers.get('server', ''),
+                    'content_type': c.last_headers.get('content-type', ''),
+                    'head': html[:400]}
+    srcs, inline = _assets(html)
+    rep['shell']['inline_scripts'] = [len(x) for x in inline]
+    rep['shell']['script_srcs'] = srcs
+    blobs = [(u, None) for u in srcs] + [('inline:%d' % i, x) for i, x in enumerate(inline)]
+    texts = []
+    for name, body in blobs[:18]:
+        if body is None:
+            ast, aurl, abody = c.req(name)
+            if ast != 200 or not abody:
+                rep['assets'].append({'url': name, 'status': ast})
+                continue
+        else:
+            ast, aurl, abody = 200, name, body
+        rep['assets'].append({'url': name, 'status': ast, 'bytes': len(abody)})
+        texts.append((name, abody))
+    if verbose:
+        print('assets:', [(a['url'], a.get('bytes')) for a in rep['assets']])
+    eps = {}
+    for name, body in texts:
+        for m in ENDPOINT_RE.finditer(body):
+            u = m.group(1)
+            if u.startswith('http') and '192.168' not in u and '127.0.0.1' not in u:
+                continue
+            eps.setdefault(u, {'path': u, 'in': name, 'count': 0})
+            eps[u]['count'] += 1
+        for m in PATH_RE.finditer(body):
+            u = m.group(1)
+            if re.search(r'\.(png|jpg|svg|ico|woff2?|ttf|css)$', u, re.I):
+                continue
+            eps.setdefault(u, {'path': u, 'in': name, 'count': 0})
+            eps[u]['count'] += 1
+    rep['endpoints'] = sorted(eps.values(), key=lambda x: -x['count'])[:120]
+    # سياق الكلمات المفتاحية
+    for kw in KW:
+        ctx = []
+        for name, body in texts:
+            for m in list(re.finditer(re.escape(kw), body))[:4]:
+                a, b = max(0, m.start() - 90), min(len(body), m.end() + 110)
+                ctx.append(re.sub(r'\s+', ' ', body[a:b]))
+        if ctx:
+            rep['keyword_contexts'][kw] = ctx[:6]
+    # مرشحون
+    def pick(pattern, cap):
+        seen, out = set(), []
+        for ep in rep['endpoints']:
+            p = ep['path']
+            if p in seen:
+                continue
+            if re.search(pattern, p, re.I):
+                seen.add(p)
+                ev = ''
+                for kw in KW:
+                    if kw.lower() in p.lower():
+                        ev = (rep['keyword_contexts'].get(kw) or [''])[0][:160]
+                        break
+                out.append({'path': p, 'in': ep['in'], 'evidence': ev})
+            if len(out) >= cap:
+                break
+        return out
+    rep['login_candidates'] = pick(r'login|signin|auth|passwd|session|token', 10)
+    rep['reboot_candidates'] = pick(r'reboot|restart|poweroff|reset|power', 12)
+    rep['usage_candidates'] = pick(r'statist|traffic|usage|flow|quota|month|bill|data', 14)
+    # محاولات دخول محدودة (عشان الراوتر ميقفلش الحساب): ٦ محاولات كتير
+    plan = []
+    cands = rep['login_candidates']
+    if cands:
+        for kind in ('json', 'form'):
+            plan.append((user, cands[0]['path'], kind))
+        for kind in ('json', 'form'):
+            plan.append(('admin', cands[0]['path'], kind))
+        if len(cands) > 1:
+            plan.append((user, cands[1]['path'], 'json'))
+    for u, path, kind in plan[:6]:
+        body = {'username': u, 'password': pwd, 'user': u, 'passwd': pwd,
+                'userName': u, 'pwd': pwd} if kind == 'json' else None
+        form = {'username': u, 'password': pwd} if kind == 'form' else None
+        ast, aurl, abody = c.req(path, json_body=body, data=form)
+        att = {'user': u, 'path': path, 'kind': kind, 'status': ast,
+               'bytes': len(abody),
+               'set_cookie': bool(c.last_headers.get('set-cookie')),
+               'content_type': c.last_headers.get('content-type', ''),
+               'looks_like_shell': abody[:200].lstrip().startswith('<!DOCTYPE') or len(abody) == shell_len,
+               'body_head': re.sub(r'\s+', ' ', abody)[:300]}
+        rep['login_attempts'].append(att)
+        if verbose:
+            print('LOGIN', u, path, kind, '->', ast, len(abody),
+                  'cookie' if att['set_cookie'] else '')
+    rep['notes'].append('read-only discovery: nothing was rebooted or changed')
+    path = _discover_file()
+    if path:
+        try:
+            tmp = path + '.tmp'
+            with open(tmp, 'w') as f:
+                json.dump(rep, f, ensure_ascii=False, indent=1)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+            rep['written_to'] = path
+            rep['public_url'] = 'https://api.altaharer.tech/uploads/' + os.path.basename(path)
+            if verbose:
+                print('discover report:', rep['public_url'])
+        except Exception as e:
+            log('discover write failed: %s' % e)
+    if verbose:
+        print('endpoints found:', len(rep['endpoints']))
+        print('login candidates:', [x['path'] for x in rep['login_candidates']])
+        print('reboot candidates:', [x['path'] for x in rep['reboot_candidates']])
+        print('usage candidates:', [x['path'] for x in rep['usage_candidates']])
+    return rep
 
 def write_status(state):
     """يكتب ملف حالة JSON يقرأه أي حد عبر https (المسار من STATUS_FILE في env)."""
@@ -236,6 +453,9 @@ def main():
             print('saved: /tmp/router-page.html')
         except Exception:
             pass
+        return
+    if mode == 'discover':
+        discover(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''), verbose=True)
         return
     if mode == 'usage':
         login(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''), verbose=True)

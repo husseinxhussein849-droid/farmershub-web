@@ -36,6 +36,12 @@ KEY_FALLBACK = 'e5dl12XYVggihggafXWf0f2YSf2Xngd1'
 
 USAGE_METHODS = ['GetUsageRecord', 'GetUsageSettings', 'GetActiveData',
                  'GetConnectionState', 'GetSystemStatus']
+# قراءات للاكتشاف: كلها قراءة فقط، بتورينا أي دالة فيها أي أرقام
+READ_METHODS = ['GetSystemStatus', 'GetSystemInfo', 'GetConnectionState', 'GetNetworkInfo',
+                'GetUsageRecord', 'GetUsageSettings', 'GetCurrentData', 'GetExtendTimes',
+                'GetConnectedDeviceList', 'GetBlockDeviceList', 'GetClientConfiguration',
+                'GetLanStatistics', 'GetLanPortInfo', 'GetWlanStatistics', 'GetCurrentTime',
+                'GetSimStatus', 'GetLanSettings', 'GetDeviceNewVersion']
 EXTRA_METHODS = ['GetSystemInfo', 'GetNetworkInfo', 'GetLanSettings', 'GetLanUserInfo',
                  'GetClientList', 'GetAssociatedDeviceList']
 
@@ -293,6 +299,9 @@ def write_status(state):
                 'methods_count': len(d.get('methods') or []),
                 'methods': (d.get('methods') or [])[:120],
                 'usage_methods': d.get('usage_methods'),
+                'reads': {k: v.get('result') for k, v in (d.get('reads') or {}).items()
+                          if v.get('ok')},
+                'keyword_contexts': d.get('keyword_contexts'),
                 'reboot_candidates': d.get('reboot_candidates'),
                 'endpoints': (d.get('endpoints') or [])[:40],
                 'notes': d.get('notes'),
@@ -330,7 +339,8 @@ def discover(e, verbose=True):
             eps[m.group(1)] = eps.get(m.group(1), 0) + 1
         rep['endpoints'] = [{'path': k, 'count': v} for k, v in
                             sorted(eps.items(), key=lambda x: -x[1])[:60]]
-        for kw in ('reboot', 'Reboot', 'restart', 'usage', 'Usage', 'traffic'):
+        for kw in ('reboot', 'Reboot', 'restart', 'usage', 'Usage', 'traffic',
+                   'UseData', 'HUseData', 'MonthlyPlan', 'ConnectedDeviceList'):
             i = js.find(kw)
             if i > 0:
                 rep.setdefault('keyword_contexts', {})[kw] = re.sub(r'\s+', ' ', js[max(0, i - 100):i + 140])
@@ -355,7 +365,14 @@ def discover(e, verbose=True):
             if e.get('ROUTER_USER') != u:
                 remember_user(u)
             rep['usage'] = read_usage(jj, verbose)
-            rep['probe'] = probe(jj, verbose)
+            rep['reads'] = {}
+            for m in READ_METHODS:
+                st3, r3 = jj.call(m)
+                rep['reads'][m] = {'status': st3,
+                                   'ok': isinstance(r3, dict) and 'result' in r3,
+                                   'result': r3.get('result', r3.get('error', r3))}
+                if verbose:
+                    print('READ', m, '->', st3, json.dumps(rep['reads'][m]['result'], ensure_ascii=False)[:160])
             break
     else:
         rep['login_ok'] = False
@@ -421,10 +438,15 @@ def main():
             discover(e, verbose=True)
     except Exception as ex:
         log('startup discover failed: %s' % ex)
+    last_disc_try = 0
     fails, last_reboot, reboots = 0, 0, []
     up = True
     last_usage = 0
     last_usage_data = {}
+    usage_prev = None
+    usage_delta = None
+    usage_at = None
+    clients = None
     while True:
         ok = internet_ok()
         if ok:
@@ -457,11 +479,30 @@ def main():
             jj = connect(e)
             if jj:
                 try:
-                    last_usage_data = read_usage(jj)['values']
+                    u = read_usage(jj)
+                    prev, prev_at = last_usage_data, usage_at
+                    last_usage_data = u['values']
+                    usage_at = time.strftime('%Y-%m-%d %H:%M:%S')
+                    if prev:
+                        usage_delta = {k: (u['values'][k] - prev[k]) for k in u['values']
+                                       if isinstance(u['values'].get(k), (int, float))
+                                       and isinstance(prev.get(k), (int, float))}
+                        usage_prev = {'at': prev_at, 'values': prev}
                     log('usage: %s' % json.dumps(last_usage_data, ensure_ascii=False))
+                    stc, rc = jj.call('GetConnectedDeviceList')
+                    if isinstance(rc, dict) and 'result' in rc:
+                        clients = rc['result']
                 except Exception as ex:
                     log('usage error: %s' % ex)
             last_usage = now
+        dp = discover_path()
+        if (not dp or not os.path.exists(dp)) and time.time() - last_disc_try > 600:
+            last_disc_try = time.time()
+            try:
+                log('discover report missing, running discovery')
+                discover(e, verbose=True)
+            except Exception as ex:
+                log('loop discover failed: %s' % ex)
         write_status({
             'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
             'internet': up,
@@ -469,6 +510,10 @@ def main():
             'last_reboot': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last_reboot)) if last_reboot else None,
             'reboots_last_hour': len([t for t in reboots if time.time() - t < 3600]),
             'usage': last_usage_data,
+            'usage_at': usage_at,
+            'usage_prev': usage_prev,
+            'usage_delta': usage_delta,
+            'clients': clients,
         })
         time.sleep(60)
 

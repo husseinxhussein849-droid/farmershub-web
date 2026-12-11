@@ -48,6 +48,10 @@ else
   NEW_PASS="${NEW_PASS:-$CUR_PASS}"
 fi
 
+# أي قيمة ما اتقالتش، ناخدها من المحفوظ
+NEW_USER="${NEW_USER:-${CUR_USER:-admin}}"
+NEW_PASS="${NEW_PASS:-$CUR_PASS}"
+
 if [ -z "$NEW_PASS" ]; then
   echo "محتاج كلمة مرور الراوتر. شغّل السطر من SSH عادي (مش من سكربت) عشان يسألك." >&2
   exit 1

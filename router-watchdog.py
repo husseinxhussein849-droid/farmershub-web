@@ -410,6 +410,17 @@ def main():
         log('manual reboot: %s' % ok)
         return
     # run: حلقة المراقبة
+    # لو مفيش تقرير اكتشاف، أو التقرير بيقول إن الدخول فشل، نعمله عند بدء الخدمة
+    try:
+        dp = discover_path()
+        need = True
+        if dp and os.path.exists(dp):
+            need = not (json.load(open(dp)).get('login_ok'))
+        if need:
+            log('startup discovery')
+            discover(e, verbose=True)
+    except Exception as ex:
+        log('startup discover failed: %s' % ex)
     fails, last_reboot, reboots = 0, 0, []
     up = True
     last_usage = 0

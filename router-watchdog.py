@@ -12,9 +12,14 @@
 import base64, json, os, re, sys, time, urllib.parse, urllib.request, urllib.error
 
 ENVF = '/etc/router-watchdog/env'
-CHECK_URL = 'https://api.altaharer.tech/api/v1/health'
+# فحص ثلاث وجهات مستقلة: نعتبر الشبكة قاطعة فقط لو كلها فشلت في نفس الدورة
+CHECK_URLS = [
+    'https://api.altaharer.tech/api/v1/health',
+    'https://www.google.com/generate_204',
+    'https://1.1.1.1/',
+]
 LOG = '/var/log/router-watchdog.log'
-FAILS_TO_REBOOT = 3
+FAILS_TO_REBOOT = 4
 COOLDOWN_S = 15 * 60
 MAX_PER_HOUR = 3
 
@@ -192,12 +197,30 @@ def usage(c, save=True, verbose=False):
                 summary[k] = m.group(1)
     return {'paths': list(found), 'values': summary}
 
-def internet_ok():
+def write_status(state):
+    """يكتب ملف حالة JSON يقرأه أي حد عبر https (المسار من STATUS_FILE في env)."""
+    path = env().get('STATUS_FILE', '')
+    if not path:
+        return
     try:
-        with urllib.request.urlopen(CHECK_URL, timeout=5) as r:
-            return r.status == 200
-    except Exception:
-        return False
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception as e:
+        log('status write failed: %s' % e)
+
+def internet_ok():
+    """True لو أي وجهة من الثلاث ردّت. القطع = فشل كل الوجهات في نفس الدورة."""
+    for url in CHECK_URLS:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as r:
+                if r.status < 400:
+                    return True
+        except Exception:
+            continue
+    return False
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'probe'
@@ -218,6 +241,8 @@ def main():
         login(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''), verbose=True)
         u = usage(c, verbose=True)
         log('usage: %s' % json.dumps(u, ensure_ascii=False))
+        write_status({'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
+                      'internet': internet_ok(), 'usage': u})
         print(json.dumps(u, ensure_ascii=False, indent=2))
         return
     if mode == 'reboot':
@@ -228,6 +253,7 @@ def main():
     fails, last_reboot, reboots = 0, 0, []
     up = True
     last_usage = 0
+    last_usage_data = {}
     while True:
         ok = internet_ok()
         if ok:
@@ -252,10 +278,19 @@ def main():
         if now - last_usage > 3600:
             try:
                 login(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''))
-                log('usage: %s' % json.dumps(usage(c), ensure_ascii=False))
+                last_usage_data = usage(c)
+                log('usage: %s' % json.dumps(last_usage_data, ensure_ascii=False))
             except Exception as ex:
                 log('usage error: %s' % ex)
             last_usage = now
+        write_status({
+            'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'internet': up,
+            'consecutive_failures': fails,
+            'last_reboot': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last_reboot)) if last_reboot else None,
+            'reboots_last_hour': len([t for t in reboots if time.time() - t < 3600]),
+            'usage': last_usage_data,
+        })
         time.sleep(60)
 
 if __name__ == '__main__':

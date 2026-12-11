@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# تثبيت/تحديث مراقب راوتر Flybox على سيرفر المحل:
+# تثبيت/تحديث مراقب راوتر Flybox (HH40V) على سيرفر المحل:
 #   curl -fsSL https://web.altaharer.tech/install-router-watchdog.sh | sudo bash
-# إعادة تشغيل نفس السطر آمنة: لو الإعدادات موجودة مش هيسأل تاني.
+# نفس السطر آمن يتكرر: بيسأل عن اسم المستخدم (Enter = يخلي القديم)
+# وكلمة السر بس لو مش محفوظة قبل كده.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "شغّله بـsudo"; exit 1; }
@@ -21,41 +22,51 @@ mkdir -p "$UPDIR"
 
 umask 077
 mkdir -p "$ENVD"
+
+CUR_USER=""; CUR_PASS=""
 if [ -s "$ENVF" ]; then
-  echo "== الإعدادات موجودة، مش هنسأل عن بيانات الراوتر"
-  RU="$(sed -n 's/^ROUTER_USER=//p' "$ENVF" | head -1)"
-  echo "   المستخدم الحالي: ${RU:-(فاضي)}"
-else
-  echo "== بيانات الراوتر (من الطرفية مباشرة، كلمة السر مش بتظهر)"
-  if [ ! -r /dev/tty ]; then
-    echo "محتاج طرفية تفاعلية. شغّل السطر من SSH عادي مش من سكربت." >&2
-    exit 1
+  CUR_USER="$(sed -n 's/^ROUTER_USER=//p' "$ENVF" | head -1)"
+  CUR_PASS="$(sed -n 's/^ROUTER_PASS=//p' "$ENVF" | head -1)"
+fi
+
+NEW_USER="${ROUTER_USER:-}"
+NEW_PASS="${ROUTER_PASS:-}"
+
+if [ -r /dev/tty ]; then
+  echo "== بيانات الراوتر (من الطرفية مباشرة)"
+  if [ -z "$NEW_USER" ]; then
+    read -rp "اسم مستخدم الراوتر [${CUR_USER:-admin}]: " NEW_USER < /dev/tty || true
   fi
-  RU="${ROUTER_USER:-}"
-  if [ -z "$RU" ]; then
-    read -rp "اسم مستخدم الراوتر [admin]: " RU < /dev/tty || true
-  fi
-  RU="${RU:-admin}"
-  RP="${ROUTER_PASS:-}"
-  if [ -z "$RP" ]; then
-    read -rsp "كلمة مرور الراوتر: " RP < /dev/tty
+  if [ -z "$NEW_USER" ]; then NEW_USER="${CUR_USER:-admin}"; fi
+  if [ -z "$NEW_PASS" ] && [ -z "$CUR_PASS" ]; then
+    read -rsp "كلمة مرور الراوتر: " NEW_PASS < /dev/tty || true
     echo
   fi
-  {
-    echo "ROUTER=http://192.168.1.1"
-    echo "ROUTER_USER=$RU"
-    echo "ROUTER_PASS=$RP"
-    echo "STATUS_FILE=$STATUS_FILE"
-    echo "DISCOVER_FILE=$DISCOVER_FILE"
-  } > "$ENVF"
-  unset RP
+else
+  echo "== مفيش طرفية تفاعلية: هستخدم الإعدادات المحفوظة زي ما هي"
+  NEW_USER="${NEW_USER:-${CUR_USER:-admin}}"
+  NEW_PASS="${NEW_PASS:-$CUR_PASS}"
 fi
+
+if [ -z "$NEW_PASS" ]; then
+  echo "محتاج كلمة مرور الراوتر. شغّل السطر من SSH عادي (مش من سكربت) عشان يسألك." >&2
+  exit 1
+fi
+
+{
+  echo "ROUTER=http://192.168.1.1"
+  echo "ROUTER_USER=$NEW_USER"
+  echo "ROUTER_PASS=$NEW_PASS"
+  echo "STATUS_FILE=$STATUS_FILE"
+  echo "DISCOVER_FILE=$DISCOVER_FILE"
+} > "$ENVF"
 chmod 600 "$ENVF"
+unset NEW_PASS CUR_PASS
 
 echo "== خدمة systemd"
 cat > /etc/systemd/system/router-watchdog.service <<'UNIT'
 [Unit]
-Description=Router watchdog (Flybox reboot on internet loss)
+Description=Router watchdog (Flybox HH40V reboot on internet loss)
 After=network-online.target
 [Service]
 Type=simple
@@ -70,15 +81,13 @@ systemctl enable router-watchdog >/dev/null 2>&1 || true
 systemctl restart router-watchdog
 sleep 2
 
-echo "== اكتشاف واجهة الراوتر (قراءة فقط، مفيش إعادة تشغيل)"
+echo "== اكتشاف واجهة الراوتر والدخول (قراءة فقط، مفيش إعادة تشغيل)"
 python3 "$DEST" discover || true
-echo "== تجربة الدخول وقراءة الاستهلاك"
-python3 "$DEST" usage || true
 
 echo
-echo "== تم"
-echo "اللوج:      tail -f /var/log/router-watchdog.log"
-echo "الحالة:     sudo python3 $DEST probe"
-echo "الاستهلاك:  sudo python3 $DEST usage"
-echo "ملف الحالة: https://api.altaharer.tech/uploads/$(basename "$STATUS_FILE")"
+echo "== تم. المستخدم المحفوظ: $NEW_USER"
+echo "اللوج:          tail -f /var/log/router-watchdog.log"
+echo "فحص الحالة:     sudo python3 $DEST probe"
+echo "الاستهلاك:      sudo python3 $DEST usage"
+echo "ملف الحالة:     https://api.altaharer.tech/uploads/$(basename "$STATUS_FILE")"
 echo "تقرير الاكتشاف: https://api.altaharer.tech/uploads/$(basename "$DISCOVER_FILE")"

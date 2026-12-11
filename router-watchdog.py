@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""مراقب راوتر Flybox: يفحص الإنترنت، ولو قطع يعيد تشغيل الراوتر.
+"""مراقب راوتر Orange Flybox HH40V (TCL): يفحص الإنترنت، ولو قطع يعيد تشغيل الراوتر.
+الواجهة اللي بيستخدمها الراوتر هي /jrd/webapi (JSON-RPC) زي واجهة TCL/Alcatel.
+
 الاستخدام:
-  python3 router-watchdog.py probe     # فحص الواجهة وطباعة ما وجده (قراءة فقط)
-  python3 router-watchdog.py reboot    # إعادة تشغيل واحدة الآن (اختبار)
-  python3 router-watchdog.py run       # حلقة المراقبة المستمرة
-بيانات الدخول من /etc/router-watchdog/env بالشكل:
+  router-watchdog.py discover   # يكتشف واجهة الراوتر ويجرب الدخول (قراءة فقط)
+  router-watchdog.py probe      # يقرأ حالة الراوتر ويطبعها
+  router-watchdog.py usage      # يقرأ استهلاك الداتا
+  router-watchdog.py reboot     # إعادة تشغيل واحدة (اختبار)
+  router-watchdog.py run        # حلقة المراقبة المستمرة
+
+بيانات الدخول من /etc/router-watchdog/env:
   ROUTER=http://192.168.1.1
   ROUTER_USER=admin
   ROUTER_PASS=xxxx
@@ -12,16 +17,27 @@
 import base64, json, os, re, sys, time, urllib.parse, urllib.request, urllib.error
 
 ENVF = '/etc/router-watchdog/env'
-# فحص ثلاث وجهات مستقلة: نعتبر الشبكة قاطعة فقط لو كلها فشلت في نفس الدورة
+LOG = '/var/log/router-watchdog.log'
+STATE_DIR = '/etc/router-watchdog'
+
+# الشبكة تعتبر قاطعة فقط لو كل الوجهات دي فشلت في نفس الدورة
 CHECK_URLS = [
     'https://api.altaharer.tech/api/v1/health',
     'https://www.google.com/generate_204',
     'https://1.1.1.1/',
 ]
-LOG = '/var/log/router-watchdog.log'
 FAILS_TO_REBOOT = 4
 COOLDOWN_S = 15 * 60
 MAX_PER_HOUR = 3
+
+# مفاتيح واجهة TCL/HH40V (احتياطي لو مقدرناش نقرأها من /dist/build.js)
+VKEY_FALLBACK = 'KSDHSDFOGQ5WERYTUIQWERTYUISDFG1HJZXCVCXBN2GDSMNDHKVKFsVBNf'
+KEY_FALLBACK = 'e5dl12XYVggihggafXWf0f2YSf2Xngd1'
+
+USAGE_METHODS = ['GetUsageRecord', 'GetUsageSettings', 'GetActiveData',
+                 'GetConnectionState', 'GetSystemStatus']
+EXTRA_METHODS = ['GetSystemInfo', 'GetNetworkInfo', 'GetLanSettings', 'GetLanUserInfo',
+                 'GetClientList', 'GetAssociatedDeviceList']
 
 def env():
     d = {'ROUTER': 'http://192.168.1.1'}
@@ -44,73 +60,136 @@ def log(msg):
     except Exception:
         pass
 
-class Client:
+def status_path():
+    return env().get('STATUS_FILE', '')
+
+def discover_path():
+    p = env().get('DISCOVER_FILE', '')
+    if p:
+        return p
+    st = status_path()
+    if st.endswith('.json'):
+        return st[:-5] + '-discover.json'
+    return ''
+
+def _write_json(path, obj):
+    if not path:
+        return False
+    try:
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        log('write %s failed: %s' % (path, e))
+        return False
+
+def encrypt(s, key):
+    """تشفير واجهة TCL: بايت لكل حرف، مفتاح متكرر."""
+    out = []
+    if not s:
+        return ''
+    for i, ch in enumerate(s):
+        c = ord(ch)
+        k = ord(key[i % len(key)])
+        out.append(chr((k & 0xF0) | ((c & 0xF) ^ (k & 0xF))))
+        out.append(chr((k & 0xF0) | ((c >> 4) ^ (k & 0xF))))
+    return ''.join(out)
+
+class Jrd:
+    """عميل /jrd/webapi للراوتر. بيحفظ التوكن وبيستخدمه في كل نداء بعده."""
+
     def __init__(self, base):
         self.base = base.rstrip('/')
+        self.vkey = VKEY_FALLBACK
+        self.key = KEY_FALLBACK
+        self.token = None
+        self.user = None
+        self.last_raw = ''
+        self.keys_from = 'fallback'
         self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
-        self.op.addheaders = [('User-Agent', 'Mozilla/5.0')]
-    def req(self, path, data=None, json_body=None, timeout=8):
+
+    def http(self, path, data=None, headers=None, timeout=15):
         url = path if path.startswith('http') else self.base + path
-        body = None
-        headers = {}
-        if json_body is not None:
-            body = json.dumps(json_body).encode()
-            headers['Content-Type'] = 'application/json'
-        elif data is not None:
-            body = urllib.parse.urlencode(data).encode()
-            headers['Content-Type'] = 'application/x-www-form-urlencoded'
-        r = urllib.request.Request(url, data=body, headers=headers)
-        self.last_headers = {}
+        req = urllib.request.Request(url, data=data, headers=headers or {})
         try:
-            with self.op.open(r, timeout=timeout) as resp:
-                self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
-                return resp.status, resp.geturl(), resp.read().decode('utf-8', 'replace')
+            with self.op.open(req, timeout=timeout) as r:
+                return r.status, r.read().decode('utf-8', 'replace')
         except urllib.error.HTTPError as e:
-            try:
-                self.last_headers = {k.lower(): v for k, v in e.headers.items()}
-            except Exception:
-                pass
-            return e.code, url, e.read().decode('utf-8', 'replace')
+            return e.code, e.read().decode('utf-8', 'replace')
         except Exception as e:
-            return 0, url, 'ERR %s' % e
+            return 0, 'ERR %s' % e
 
-def find_form(html):
-    forms = []
-    for m in re.finditer(r'<form[^>]*>.*?</form>', html, re.I | re.S):
-        block = m.group(0)
-        action = (re.search(r'action=["\']([^"\']*)', block, re.I) or [None, ''])[1]
-        fields = re.findall(r'<input[^>]*name=["\']([^"\']+)["\'][^>]*>', block, re.I)
-        pwd = re.search(r'<input[^>]*type=["\']password["\'][^>]*name=["\']([^"\']+)', block, re.I)
-        forms.append({'action': action, 'fields': fields,
-                      'password_field': pwd.group(1) if pwd else None})
-    return forms
+    def load_keys(self, verbose=False):
+        st, js = self.http('/dist/build.js', timeout=40)
+        if st == 200 and len(js) > 200:
+            m = re.search(r'_TclRequestVerificationKey\W{0,4}"([^"]{8,200})"', js)
+            if m:
+                self.vkey = m.group(1)
+            m2 = None
+            for m2 in re.finditer(r't=["\']([A-Za-z0-9+/=]{8,120})["\']', js):
+                pass
+            pos = js.find('encrypt')
+            if pos > 0:
+                near = js[pos:pos + 600]
+                m3 = re.search(r't=["\']([A-Za-z0-9+/=]{8,120})["\']', near)
+                if m3:
+                    self.key = m3.group(1)
+            self.keys_from = 'build.js (%d bytes)' % len(js)
+        if verbose:
+            print('keys from:', self.keys_from, '| vkey:', self.vkey[:12] + '...')
+        return st, js
 
-REBOOT_WORDS = r'(?i)reboot|restart|reset|power|إعادة|اعاده|تشغيل|ايقاف|إيقاف|ريبوت'
+    def call(self, method, params=None, timeout=15):
+        body = json.dumps({'id': '12', 'jsonrpc': '2.0', 'method': method,
+                           'params': params or {}}).encode()
+        h = {'_TclRequestVerificationKey': self.vkey,
+             'Referer': self.base + '/index.html',
+             'Content-Type': 'application/json'}
+        if self.token:
+            h['_TclRequestVerificationToken'] = encrypt(self.token, self.key)
+        st, raw = self.http('/jrd/webapi', data=body, headers=h, timeout=timeout)
+        self.last_raw = raw
+        try:
+            return st, json.loads(raw)
+        except Exception:
+            return st, {'_raw': raw[:400]}
 
-def candidates(html, base):
-    out = []
-    for m in re.finditer(r'<(a|button|input)\b[^>]*>', html, re.I):
-        tag = m.group(0)
-        if re.search(REBOOT_WORDS, tag):
-            u = re.search(r'(?:href|action|onclick|name|id|value)=["\']([^"\']+)["\']', tag, re.I)
-            if u:
-                out.append(u.group(1))
-    for m in re.finditer(r'<(?:a|button)\b([^>]*)>([^<]{2,40})</(?:a|button)>', html, re.I | re.S):
-        if re.search(REBOOT_WORDS, m.group(2)):
-            u = re.search(r'href=["\']([^"\']+)["\']', m.group(1), re.I)
-            if u:
-                out.append(u.group(1))
-    for m in re.finditer(r'''(?:href|action|src|onclick)=["']([^"']*)["']''', html, re.I):
-        u = m.group(1)
-        if re.search(r'(?i)reboot|restart|reset|إعادة|اعاده', u):
-            out.append(u)
-    out += ['/html/reboot.html', '/reboot', '/goform/reboot', '/api/device/reboot',
-            '/cgi-bin/reboot.cgi', '/userRpm/SysRebootRpm.htm']
-    seen, uniq = set(), []
-    for u in out:
-        if u and u not in seen:
-            seen.add(u); uniq.append(u)
-    return uniq
+    def login(self, user, pwd, verbose=False):
+        if self.token:
+            return True
+        for params in ({'UserName': encrypt(user, self.key), 'Password': encrypt(pwd, self.key)},
+                       {'UserName': user, 'Password': pwd}):
+            st, r = self.call('Login', params)
+            if isinstance(r, dict) and isinstance(r.get('result'), dict) and r['result'].get('token'):
+                self.token = str(r['result']['token'])
+                self.user = user
+                log('login OK as %r (token len %d)' % (user, len(self.token)))
+                return True
+            if verbose:
+                print('Login attempt ->', st, json.dumps(r, ensure_ascii=False)[:200])
+        log('login failed for %r' % user)
+        return False
+
+    def reboot(self, verbose=False):
+        st, r = self.call('SetDeviceReboot', timeout=20)
+        ok = isinstance(r, dict) and 'result' in r and not (r.get('error'))
+        if verbose:
+            print('SetDeviceReboot ->', st, json.dumps(r, ensure_ascii=False)[:300])
+        return ok
+
+def internet_ok():
+    """True لو أي وجهة من الثلاث ردّت. القطع = فشل كل الوجهات في نفس الدورة."""
+    for url in CHECK_URLS:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as r:
+                if r.status < 400:
+                    return True
+        except Exception:
+            continue
+    return False
 
 WORKING_USER = {'name': None}
 
@@ -135,341 +214,202 @@ def remember_user(u):
             f.write('\n'.join(out) + '\n')
         os.chmod(tmp, 0o600)
         os.replace(tmp, ENVF)
-        log('saved working router user %r to %s' % (u, ENVF))
+        log('saved working router user %r' % u)
     except Exception as ex:
         log('could not save working user: %s' % ex)
 
-def login(c, user, pwd, verbose=False):
-    """بيجرب المستخدم اللي في الإعدادات، وبعده admin، ويحفظ اللي نجح."""
-    tried = []
-    for u in [WORKING_USER['name'], user, 'admin']:
-        if not u or u in tried:
+def connect(e, verbose=False):
+    """يعمل عميل ويسجل دخول. بيجرب المستخدم المحفوظ وبعده admin."""
+    j = Jrd(e.get('ROUTER', 'http://192.168.1.1'))
+    j.load_keys(verbose)
+    pwd = e.get('ROUTER_PASS', '')
+    for u in [WORKING_USER['name'], e.get('ROUTER_USER', ''), 'admin']:
+        if not u:
             continue
-        tried.append(u)
-        home = _login_try(c, u, pwd, verbose)
-        if home is not None:
-            if WORKING_USER['name'] != u:
-                log('login OK as %r' % u)
-                if user and u != user:
-                    remember_user(u)
+        if j.login(u, pwd, verbose):
             WORKING_USER['name'] = u
-            return home
-        if verbose:
-            print('login attempt as %r failed' % u)
-    log('login failed for users %s' % tried)
+            if e.get('ROUTER_USER') != u:
+                remember_user(u)
+            return j
     return None
 
-def _login_try(c, user, pwd, verbose=False):
-    st, url, html = c.req('/')
-    forms = find_form(html)
-    if verbose:
-        print('GET / ->', st, url, len(html))
-        t = re.search(r'<title[^>]*>(.*?)</title>', html, re.I | re.S)
-        print('title:', (t.group(1).strip() if t else '-'))
-        print('forms:', forms)
-    # 1) نموذج HTML عادي
-    for f in forms:
-        if not f['password_field']:
-            continue
-        action = f['action'] or url
-        data = {}
-        for fld in f['fields']:
-            low = fld.lower()
-            if low == f['password_field'].lower():
-                data[fld] = pwd
-            elif re.search(r'user|name|login|account', low):
-                data[fld] = user
-            else:
-                data[fld] = ''
-        st2, url2, html2 = c.req(action, data=data)
-        if verbose:
-            print('POST', action, '->', st2, url2)
-        if st2 in (200, 302) and not re.search(r'(?i)invalid|incorrect|خطأ', html2):
-            return html2
-    # 2) Huawei / Flybox JSON API
-    for path, body in [('/api/user/login', {'username': user, 'password': pwd}),
-                       ('/api/user/login', {'user': user, 'pass': pwd})]:
-        st3, _, html3 = c.req(path, json_body=body)
-        if verbose:
-            print('JSON', path, '->', st3, html3[:120])
-        if st3 == 200 and '"error"' not in html3.lower():
-            _, _, home = c.req('/')
-            return home
-    # 3) Huawei login.cgi (base64)
-    st4, _, html4 = c.req('/html/login.cgi', data={
-        'Username': base64.b64encode(user.encode()).decode(),
-        'Password': base64.b64encode(pwd.encode()).decode(),
-        'Language': 'english'})
-    if verbose:
-        print('login.cgi ->', st4)
-    if st4 in (200, 302):
-        _, _, home = c.req('/')
-        return home
-    return None
-
-def reboot(c, user, pwd, verbose=False):
-    home = login(c, user, pwd, verbose)
-    if home is None:
-        log('login failed')
-        return False
-    for u in candidates(home, c.base):
-        for method in ('GET', 'POST'):
-            st, url, body = c.req(u, data={} if method == 'POST' else None)
-            if verbose:
-                print(method, u, '->', st)
-            if st in (200, 302) and not re.search(r'(?i)error|denied', body[:400]):
-                log('reboot request accepted: %s %s (%s)' % (method, u, st))
-                return True
-    return False
-
-USAGE_PATHS = ['/api/monitor/status', '/api/device/information', '/api/monitor/monthly',
-               '/api/statistic/monthly', '/html/statistic.html', '/html/usage.html',
-               '/html/traffic.html', '/api/user/status']
-KEYS = ['TotalUsage', 'CurrentMonthDownload', 'CurrentMonthUpload', 'MonthUsage',
-        'UsedTraffic', 'TotalTraffic', 'RemainingTraffic', 'CurrentDayUsed']
-
-def usage(c, save=True, verbose=False):
-    """بيقرأ صفحة استهلاك البيانات ويطلع الأرقام اللي فيها."""
-    found = {}
-    paths = list(USAGE_PATHS)
-    try:
-        rep = json.load(open(_discover_file()))
-        for cand in rep.get('usage_candidates', [])[:8]:
-            if cand['path'] not in paths:
-                paths.append(cand['path'])
-    except Exception:
-        pass
-    for path in paths:
-        st, url, body = c.req(path)
-        if verbose:
-            print('USAGE', path, '->', st, len(body))
-        if st == 200 and len(body) > 20:
-            found[path] = body
-            if save:
-                try:
-                    open('/tmp/router-usage.html', 'w').write(body)
-                except Exception:
-                    pass
-    summary = {}
-    for body in found.values():
-        for k in KEYS:
-            m = re.search(r'"?' + k + r'"?\s*[:=]\s*"?([0-9.]+)', body)
-            if m:
-                summary[k] = m.group(1)
-    return {'paths': list(found), 'values': summary}
-
-ENDPOINT_RE = re.compile(r'''["'`]((?:https?://[^"'`\s]*?)?/(?:api|goform|cgi-bin|asp|reqproc|ws|ajax|cgi|xml|json)[^"'`\s]{0,90})["'`]''')
-PATH_RE = re.compile(r'''["'`](/[A-Za-z0-9_\-./]{2,70})["'`]''')
-KW = ['login', 'Login', 'signin', 'password', 'passwd', 'reboot', 'restart', 'Reboot',
-      'statistic', 'traffic', 'usage', 'flow', 'quota', 'month', 'csrf', 'token', 'session']
-
-def _discover_file():
-    e = env()
-    if e.get('DISCOVER_FILE'):
-        return e['DISCOVER_FILE']
-    st = e.get('STATUS_FILE', '')
-    if st.endswith('.json'):
-        return st[:-5] + '-discover.json'
-    return ''
-
-def _assets(html):
-    out = []
-    for m in re.finditer(r'<script[^>]+src=["\']([^"\']+)["\']', html, re.I):
-        out.append(m.group(1))
-    for m in re.finditer(r'<link[^>]+href=["\']([^"\']+\.(?:js|css))["\']', html, re.I):
-        out.append(m.group(1))
-    inline = []
-    for m in re.finditer(r'<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>', html, re.I | re.S):
-        if len(m.group(1)) > 20:
-            inline.append(m.group(1))
-    seen, uniq = set(), []
-    for u in out:
-        if u not in seen:
-            seen.add(u)
-            uniq.append(u)
-    return uniq[:15], inline
-
-def discover(c, user, pwd, verbose=True):
-    """اكتشاف واجهة الراوتر: يقرأ الـHTML والملفات اللي فيها، ويطلع المسارات
-    اللي بيسيبها الـJS، ويجرب دخول JSON، ويكتب كل حاجة في ملف JSON منشور.
-    قراءة فقط: مفيش أي إعادة تشغيل هنا."""
-    rep = {'when': time.strftime('%Y-%m-%d %H:%M:%S'), 'router': c.base,
-           'configured_user': user, 'assets': [], 'endpoints': [], 'login_attempts': [],
-           'reboot_candidates': [], 'usage_candidates': [], 'keyword_contexts': {},
-           'notes': []}
-    st, url, html = c.req('/index.html')
-    shell_len = len(html)
-    t = re.search(r'<title[^>]*>(.*?)</title>', html, re.I | re.S)
-    rep['shell'] = {'status': st, 'url': url, 'bytes': shell_len,
-                    'title': (t.group(1).strip() if t else ''),
-                    'server': c.last_headers.get('server', ''),
-                    'content_type': c.last_headers.get('content-type', ''),
-                    'head': html[:400]}
-    srcs, inline = _assets(html)
-    rep['shell']['inline_scripts'] = [len(x) for x in inline]
-    rep['shell']['script_srcs'] = srcs
-    blobs = [(u, None) for u in srcs] + [('inline:%d' % i, x) for i, x in enumerate(inline)]
-    texts = []
-    for name, body in blobs[:18]:
-        if body is None:
-            ast, aurl, abody = c.req(name)
-            if ast != 200 or not abody:
-                rep['assets'].append({'url': name, 'status': ast})
-                continue
-        else:
-            ast, aurl, abody = 200, name, body
-        rep['assets'].append({'url': name, 'status': ast, 'bytes': len(abody)})
-        texts.append((name, abody))
-    if verbose:
-        print('assets:', [(a['url'], a.get('bytes')) for a in rep['assets']])
-    eps = {}
-    for name, body in texts:
-        for m in ENDPOINT_RE.finditer(body):
-            u = m.group(1)
-            if u.startswith('http') and '192.168' not in u and '127.0.0.1' not in u:
-                continue
-            eps.setdefault(u, {'path': u, 'in': name, 'count': 0})
-            eps[u]['count'] += 1
-        for m in PATH_RE.finditer(body):
-            u = m.group(1)
-            if re.search(r'\.(png|jpg|svg|ico|woff2?|ttf|css)$', u, re.I):
-                continue
-            eps.setdefault(u, {'path': u, 'in': name, 'count': 0})
-            eps[u]['count'] += 1
-    rep['endpoints'] = sorted(eps.values(), key=lambda x: -x['count'])[:120]
-    # سياق الكلمات المفتاحية
-    for kw in KW:
-        ctx = []
-        for name, body in texts:
-            for m in list(re.finditer(re.escape(kw), body))[:4]:
-                a, b = max(0, m.start() - 90), min(len(body), m.end() + 110)
-                ctx.append(re.sub(r'\s+', ' ', body[a:b]))
-        if ctx:
-            rep['keyword_contexts'][kw] = ctx[:6]
-    # مرشحون
-    def pick(pattern, cap):
-        seen, out = set(), []
-        for ep in rep['endpoints']:
-            p = ep['path']
-            if p in seen:
-                continue
-            if re.search(pattern, p, re.I):
-                seen.add(p)
-                ev = ''
-                for kw in KW:
-                    if kw.lower() in p.lower():
-                        ev = (rep['keyword_contexts'].get(kw) or [''])[0][:160]
-                        break
-                out.append({'path': p, 'in': ep['in'], 'evidence': ev})
-            if len(out) >= cap:
-                break
+def numbers(obj, out, depth=0):
+    """يجمع أي قيم أرقام أسماؤها بتشير لاستهلاك أو داتا."""
+    if depth > 6:
         return out
-    rep['login_candidates'] = pick(r'login|signin|auth|passwd|session|token', 10)
-    rep['reboot_candidates'] = pick(r'reboot|restart|poweroff|reset|power', 12)
-    rep['usage_candidates'] = pick(r'statist|traffic|usage|flow|quota|month|bill|data', 14)
-    # محاولات دخول محدودة (عشان الراوتر ميقفلش الحساب): ٦ محاولات كتير
-    plan = []
-    cands = rep['login_candidates']
-    if cands:
-        for kind in ('json', 'form'):
-            plan.append((user, cands[0]['path'], kind))
-        for kind in ('json', 'form'):
-            plan.append(('admin', cands[0]['path'], kind))
-        if len(cands) > 1:
-            plan.append((user, cands[1]['path'], 'json'))
-    for u, path, kind in plan[:6]:
-        body = {'username': u, 'password': pwd, 'user': u, 'passwd': pwd,
-                'userName': u, 'pwd': pwd} if kind == 'json' else None
-        form = {'username': u, 'password': pwd} if kind == 'form' else None
-        ast, aurl, abody = c.req(path, json_body=body, data=form)
-        att = {'user': u, 'path': path, 'kind': kind, 'status': ast,
-               'bytes': len(abody),
-               'set_cookie': bool(c.last_headers.get('set-cookie')),
-               'content_type': c.last_headers.get('content-type', ''),
-               'looks_like_shell': abody[:200].lstrip().startswith('<!DOCTYPE') or len(abody) == shell_len,
-               'body_head': re.sub(r'\s+', ' ', abody)[:300]}
-        rep['login_attempts'].append(att)
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, (int, float)) and re.search(r'(?i)usage|traffic|byte|data|quota|remain|total|month|flow', str(k)):
+                out[str(k)] = v
+            elif isinstance(v, str) and re.search(r'^\d+(\.\d+)?$', v) and re.search(r'(?i)usage|traffic|byte|data|quota|remain|total|month|flow', str(k)):
+                out[str(k)] = v
+            else:
+                numbers(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj[:50]:
+            numbers(v, out, depth + 1)
+    return out
+
+def read_usage(j, verbose=False):
+    """يقرأ استهلاك الداتا من واجهة الراوتر."""
+    res = {'methods': {}, 'values': {}}
+    for m in USAGE_METHODS:
+        st, r = j.call(m)
+        res['methods'][m] = {'status': st, 'ok': isinstance(r, dict) and 'result' in r,
+                             'result': r.get('result', r.get('error', r))}
         if verbose:
-            print('LOGIN', u, path, kind, '->', ast, len(abody),
-                  'cookie' if att['set_cookie'] else '')
-    rep['notes'].append('read-only discovery: nothing was rebooted or changed')
-    path = _discover_file()
-    if path:
-        try:
-            tmp = path + '.tmp'
-            with open(tmp, 'w') as f:
-                json.dump(rep, f, ensure_ascii=False, indent=1)
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, path)
-            rep['written_to'] = path
-            rep['public_url'] = 'https://api.altaharer.tech/uploads/' + os.path.basename(path)
-            if verbose:
-                print('discover report:', rep['public_url'])
-        except Exception as e:
-            log('discover write failed: %s' % e)
-    if verbose:
-        print('endpoints found:', len(rep['endpoints']))
-        print('login candidates:', [x['path'] for x in rep['login_candidates']])
-        print('reboot candidates:', [x['path'] for x in rep['reboot_candidates']])
-        print('usage candidates:', [x['path'] for x in rep['usage_candidates']])
-    return rep
+            print(m, '->', st, json.dumps(res['methods'][m]['result'], ensure_ascii=False)[:200])
+    res['values'] = numbers(res['methods'], {})
+    return res
+
+def probe(j, verbose=True):
+    """قراءة حالة الراوتر بدون أي تغيير."""
+    out = {}
+    for m in ['GetSystemStatus', 'GetSystemInfo', 'GetConnectionState'] + EXTRA_METHODS:
+        st, r = j.call(m)
+        ok = isinstance(r, dict) and 'result' in r
+        out[m] = {'status': st, 'ok': ok,
+                  'result': r.get('result', r.get('error', r))}
+        if verbose:
+            print(m, '->', st, json.dumps(out[m]['result'], ensure_ascii=False)[:300])
+    return out
 
 def write_status(state):
-    """يكتب ملف حالة JSON يقرأه أي حد عبر https (المسار من STATUS_FILE في env)."""
-    path = env().get('STATUS_FILE', '')
+    """يكتب ملف حالة JSON منشور، ومعاه ملخص الاكتشاف لو موجود."""
+    path = status_path()
     if not path:
         return
-    try:
-        tmp = path + '.tmp'
-        with open(tmp, 'w') as f:
-            json.dump(state, f, ensure_ascii=False)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except Exception as e:
-        log('status write failed: %s' % e)
-
-def internet_ok():
-    """True لو أي وجهة من الثلاث ردّت. القطع = فشل كل الوجهات في نفس الدورة."""
-    for url in CHECK_URLS:
+    dp = discover_path()
+    if dp and os.path.exists(dp):
         try:
-            with urllib.request.urlopen(url, timeout=5) as r:
-                if r.status < 400:
-                    return True
-        except Exception:
-            continue
-    return False
+            d = json.load(open(dp))
+            state['discover'] = {
+                'when': d.get('when'),
+                'keys_from': d.get('keys_from'),
+                'login_ok': d.get('login_ok'),
+                'login_user': d.get('login_user'),
+                'login_response': d.get('login_response'),
+                'shell': d.get('shell'),
+                'methods_count': len(d.get('methods') or []),
+                'methods': (d.get('methods') or [])[:120],
+                'usage_methods': d.get('usage_methods'),
+                'reboot_candidates': d.get('reboot_candidates'),
+                'endpoints': (d.get('endpoints') or [])[:40],
+                'notes': d.get('notes'),
+            }
+        except Exception as ex:
+            state['discover'] = {'error': str(ex)}
+    _write_json(path, state)
+
+METHOD_RE = re.compile(r'["\']((?:Get|Set|Delete|get|set)[A-Za-z0-9_]{2,40})["\']')
+ENDPOINT_RE = re.compile(r'''["'`]((?:https?://[^"'`\s]*?)?/(?:jrd|api|goform|cgi-bin|asp|reqproc|ws|ajax|cgi)[^"'`\s]{0,90})["'`]''')
+
+def discover(e, verbose=True):
+    """اكتشاف واجهة HH40V: يقرأ /index.html و/dist/build.js، يطلع المفاتيح
+    وأسماء دوال الـAPI والمسارات، ويجرب الدخول، ويقرأ الاستهلاك والحالة.
+    كله قراءة فقط: مفيش إعادة تشغيل."""
+    rep = {'when': time.strftime('%Y-%m-%d %H:%M:%S'),
+           'router': e.get('ROUTER', 'http://192.168.1.1'),
+           'configured_user': e.get('ROUTER_USER', ''),
+           'notes': ['read-only discovery: nothing was rebooted'],
+           'methods': [], 'endpoints': [], 'login_attempts': []}
+    j = Jrd(rep['router'])
+    st, html = j.http('/index.html')
+    t = re.search(r'<title[^>]*>(.*?)</title>', html, re.I | re.S)
+    rep['shell'] = {'status': st, 'bytes': len(html),
+                    'title': (t.group(1).strip() if t else ''),
+                    'head': html[:600],
+                    'script_srcs': re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', html, re.I)[:10]}
+    kst, js = j.load_keys(verbose)
+    rep['keys_from'] = j.keys_from
+    rep['build_js'] = {'status': kst, 'bytes': len(js)}
+    if js:
+        rep['methods'] = sorted(set(m.group(1) for m in METHOD_RE.finditer(js)))
+        eps = {}
+        for m in ENDPOINT_RE.finditer(js):
+            eps[m.group(1)] = eps.get(m.group(1), 0) + 1
+        rep['endpoints'] = [{'path': k, 'count': v} for k, v in
+                            sorted(eps.items(), key=lambda x: -x[1])[:60]]
+        for kw in ('reboot', 'Reboot', 'restart', 'usage', 'Usage', 'traffic'):
+            i = js.find(kw)
+            if i > 0:
+                rep.setdefault('keyword_contexts', {})[kw] = re.sub(r'\s+', ' ', js[max(0, i - 100):i + 140])
+    rep['reboot_candidates'] = [m for m in rep['methods'] if re.search(r'(?i)reboot|restart|poweroff|reset', m)]
+    rep['usage_methods'] = [m for m in rep['methods'] if re.search(r'(?i)usage|traffic|data|statis|flow', m)]
+    # محاولات دخول: المستخدم المحفوظ ثم admin (بحد أقصى، عشان الحساب ميتقفلش)
+    pwd = e.get('ROUTER_PASS', '')
+    for u in [x for x in [e.get('ROUTER_USER', ''), 'admin'] if x]:
+        jj = Jrd(rep['router'])
+        jj.vkey, jj.key, jj.keys_from = j.vkey, j.key, j.keys_from
+        st2, r = jj.call('Login', {'UserName': encrypt(u, jj.key), 'Password': encrypt(pwd, jj.key)})
+        rep['login_attempts'].append({'user': u, 'status': st2,
+                                      'response': json.dumps(r, ensure_ascii=False)[:400]})
+        if verbose:
+            print('Login', u, '->', st2, json.dumps(r, ensure_ascii=False)[:200])
+        if isinstance(r, dict) and isinstance(r.get('result'), dict) and r['result'].get('token'):
+            jj.token = str(r['result']['token'])
+            rep['login_ok'] = True
+            rep['login_user'] = u
+            rep['login_response'] = json.dumps(r, ensure_ascii=False)[:400]
+            WORKING_USER['name'] = u
+            if e.get('ROUTER_USER') != u:
+                remember_user(u)
+            rep['usage'] = read_usage(jj, verbose)
+            rep['probe'] = probe(jj, verbose)
+            break
+    else:
+        rep['login_ok'] = False
+    # مسارات محتملة كإحتياطي لو الـbuild.js مش موجود
+    if not rep['endpoints']:
+        rep['endpoints'] = [{'path': p, 'count': 1} for p in
+                            ['/jrd/webapi', '/cgi-bin/webproc', '/goform/goform_set_cmd_process']]
+    dp = discover_path()
+    if _write_json(dp, rep):
+        rep['public_url'] = 'https://api.altaharer.tech/uploads/' + os.path.basename(dp)
+        if verbose:
+            print('discover report:', rep['public_url'])
+    write_status({'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
+                  'internet': internet_ok(),
+                  'login_ok': rep.get('login_ok'),
+                  'usage': (rep.get('usage') or {}).get('values', {})})
+    if verbose:
+        print('login_ok:', rep.get('login_ok'), 'as', rep.get('login_user'))
+        print('methods found:', len(rep['methods']))
+        print('reboot candidates:', rep['reboot_candidates'][:10])
+        print('usage methods:', rep['usage_methods'][:12])
+    return rep
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'probe'
     e = env()
-    c = Client(e['ROUTER'])
-    if mode == 'probe':
-        login(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''), verbose=True)
-        st, url, html = c.req('/')
-        print('after-login page:', st, url, len(html))
-        print('reboot candidates:', candidates(html, c.base)[:12])
-        try:
-            open('/tmp/router-page.html', 'w').write(html)
-            print('saved: /tmp/router-page.html')
-        except Exception:
-            pass
-        return
     if mode == 'discover':
-        discover(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''), verbose=True)
+        discover(e, verbose=True)
+        return
+    j = connect(e, verbose=(mode in ('probe', 'usage', 'reboot')))
+    if mode == 'probe':
+        if not j:
+            print('login failed')
+            return
+        probe(j, verbose=True)
         return
     if mode == 'usage':
-        login(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''), verbose=True)
-        u = usage(c, verbose=True)
-        log('usage: %s' % json.dumps(u, ensure_ascii=False))
+        if not j:
+            print('login failed')
+            return
+        u = read_usage(j, verbose=True)
+        log('usage: %s' % json.dumps(u['values'], ensure_ascii=False))
         write_status({'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
-                      'internet': internet_ok(), 'usage': u})
+                      'internet': internet_ok(), 'login_ok': True, 'usage': u['values']})
         print(json.dumps(u, ensure_ascii=False, indent=2))
         return
     if mode == 'reboot':
-        ok = reboot(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''), verbose=True)
+        if not j:
+            print('login failed')
+            return
+        ok = j.reboot(verbose=True)
         log('manual reboot: %s' % ok)
         return
-    # run
+    # run: حلقة المراقبة
     fails, last_reboot, reboots = 0, 0, []
     up = True
     last_usage = 0
@@ -483,25 +423,33 @@ def main():
         else:
             fails += 1
             if up:
-                log('internet check failed (%d)' % fails)
+                log('internet check failed (%d/%d)' % (fails, FAILS_TO_REBOOT))
             up = False
             now = time.time()
             reboots = [t for t in reboots if now - t < 3600]
             if fails >= FAILS_TO_REBOOT and now - last_reboot > COOLDOWN_S and len(reboots) < MAX_PER_HOUR:
-                log('rebooting router after %d failures' % fails)
-                last_reboot = now
-                reboots.append(now)
-                if reboot(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', '')):
-                    time.sleep(100)
-                fails = 0
+                j = connect(e)
+                if j:
+                    log('rebooting router after %d failed checks' % fails)
+                    if j.reboot():
+                        log('reboot request accepted')
+                        last_reboot = now
+                        reboots.append(now)
+                        time.sleep(120)
+                        fails = 0
+                    else:
+                        log('reboot request rejected')
+                else:
+                    log('cannot login to reboot')
         now = time.time()
         if now - last_usage > 3600:
-            try:
-                login(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''))
-                last_usage_data = usage(c)
-                log('usage: %s' % json.dumps(last_usage_data, ensure_ascii=False))
-            except Exception as ex:
-                log('usage error: %s' % ex)
+            jj = connect(e)
+            if jj:
+                try:
+                    last_usage_data = read_usage(jj)['values']
+                    log('usage: %s' % json.dumps(last_usage_data, ensure_ascii=False))
+                except Exception as ex:
+                    log('usage error: %s' % ex)
             last_usage = now
         write_status({
             'updated': time.strftime('%Y-%m-%d %H:%M:%S'),

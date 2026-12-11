@@ -164,6 +164,34 @@ def reboot(c, user, pwd, verbose=False):
                 return True
     return False
 
+USAGE_PATHS = ['/api/monitor/status', '/api/device/information', '/api/monitor/monthly',
+               '/api/statistic/monthly', '/html/statistic.html', '/html/usage.html',
+               '/html/traffic.html', '/api/user/status']
+KEYS = ['TotalUsage', 'CurrentMonthDownload', 'CurrentMonthUpload', 'MonthUsage',
+        'UsedTraffic', 'TotalTraffic', 'RemainingTraffic', 'CurrentDayUsed']
+
+def usage(c, save=True, verbose=False):
+    """بيقرأ صفحة استهلاك البيانات ويطلع الأرقام اللي فيها."""
+    found = {}
+    for path in USAGE_PATHS:
+        st, url, body = c.req(path)
+        if verbose:
+            print('USAGE', path, '->', st, len(body))
+        if st == 200 and len(body) > 20:
+            found[path] = body
+            if save:
+                try:
+                    open('/tmp/router-usage.html', 'w').write(body)
+                except Exception:
+                    pass
+    summary = {}
+    for body in found.values():
+        for k in KEYS:
+            m = re.search(r'"?' + k + r'"?\s*[:=]\s*"?([0-9.]+)', body)
+            if m:
+                summary[k] = m.group(1)
+    return {'paths': list(found), 'values': summary}
+
 def internet_ok():
     try:
         with urllib.request.urlopen(CHECK_URL, timeout=5) as r:
@@ -186,6 +214,12 @@ def main():
         except Exception:
             pass
         return
+    if mode == 'usage':
+        login(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''), verbose=True)
+        u = usage(c, verbose=True)
+        log('usage: %s' % json.dumps(u, ensure_ascii=False))
+        print(json.dumps(u, ensure_ascii=False, indent=2))
+        return
     if mode == 'reboot':
         ok = reboot(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''), verbose=True)
         log('manual reboot: %s' % ok)
@@ -193,6 +227,7 @@ def main():
     # run
     fails, last_reboot, reboots = 0, 0, []
     up = True
+    last_usage = 0
     while True:
         ok = internet_ok()
         if ok:
@@ -213,6 +248,14 @@ def main():
                 if reboot(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', '')):
                     time.sleep(100)
                 fails = 0
+        now = time.time()
+        if now - last_usage > 3600:
+            try:
+                login(c, e.get('ROUTER_USER', ''), e.get('ROUTER_PASS', ''))
+                log('usage: %s' % json.dumps(usage(c), ensure_ascii=False))
+            except Exception as ex:
+                log('usage error: %s' % ex)
+            last_usage = now
         time.sleep(60)
 
 if __name__ == '__main__':

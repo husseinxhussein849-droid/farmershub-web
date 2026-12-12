@@ -33,6 +33,18 @@ MARKET = 'https://api.altaharer.tech/api/v1/market/products?per_page=6'
 UA = 'okhttp/4.12.0'
 API_PORT = 5010
 
+# No arguments: the full cleanup (unpublish seller 2's published listings,
+# patch the market ordering, restart). --hide-seller N: hide every listing of
+# one seller, no code change, no restart, no backup.
+ARGS = sys.argv[1:]
+HIDE = None
+if ARGS:
+    if len(ARGS) == 2 and ARGS[0] == '--hide-seller' and ARGS[1].isdigit():
+        HIDE = int(ARGS[1])
+    else:
+        print('usage: fh_shop_fix.py [--hide-seller SELLER_ID]')
+        sys.exit(2)
+
 
 def sh(cmd):
     p = subprocess.run(cmd, shell=True, capture_output=True, text=True)
@@ -313,6 +325,45 @@ if TOTAL < 2000:
     print('STOP: %s holds only %d rows, this does not look like the live shop, nothing changed'
           % (TABLE, TOTAL))
     sys.exit(1)
+
+# ---------------- hide one seller and stop -------------
+if HIDE is not None:
+    con = ro(DB)
+    rows = con.execute('select id, name, price, image_url, thumbnail_url, "%s" '
+                       'from "%s" where "%s"=? order by id'
+                       % (ACTIVE, TABLE, SELLER), (HIDE,)).fetchall()
+    con.close()
+    if not rows:
+        print('STOP: seller %d has no rows in %s, nothing changed' % (HIDE, TABLE))
+        sys.exit(1)
+    live = [r for r in rows if r[5] == ON]
+    print('seller %d: %d row(s), %d active' % (HIDE, len(rows), len(live)))
+    for r in rows:
+        has_img = any((v or '').strip() for v in r[3:5])
+        print('  id=%s name=%s price=%s active=%s image=%s'
+              % (r[0], r[1], r[2], r[5], 'yes' if has_img else 'no'))
+    if not live:
+        print('STOP: seller %d has no active rows, nothing changed' % HIDE)
+        sys.exit(0)
+    con = sqlite3.connect(DB)
+    cur = con.cursor()
+    cur.execute('update "%s" set "%s"=? where "%s"=? and "%s"=?'
+                % (TABLE, ACTIVE, SELLER, ACTIVE), (OFF, HIDE, ON))
+    con.commit()
+    n = cur.rowcount
+    ids = [str(r[0]) for r in live]
+    after_active = cur.execute('select count(*) from "%s" where "%s"=? and "%s"=?'
+                               % (TABLE, SELLER, ACTIVE), (HIDE, ON)).fetchone()[0]
+    after_market = cur.execute('select count(*) from "%s" where "%s"=? and (%s)'
+                               % (TABLE, ACTIVE, IMG_COND), (ON,)).fetchone()[0]
+    after_total = cur.execute('select count(*) from "%s"' % TABLE).fetchone()[0]
+    con.close()
+    print('HID %d row(s) for seller %d' % (n, HIDE))
+    print('after: seller %d active=%d, market visible=%d, rows total=%d'
+          % (HIDE, after_active, after_market, after_total))
+    print('REVERSE: sqlite3 %s "update %s set %s=%r where %s=%d and id in (%s)"  -- %d row(s)'
+          % (DB, TABLE, ACTIVE, ON, SELLER, HIDE, ','.join(ids), n))
+    sys.exit(0)
 
 PID = pick_pid(procs, APP, PORTS)
 if not PID:

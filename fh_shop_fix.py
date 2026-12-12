@@ -8,16 +8,15 @@
    and image columns from that table's real schema. Nothing is hard-coded.
 2. Backs up the database, appn.py and models.py with a timestamp.
 3. Prints the row counts, unpublishes (active flag off) only seller 2's
-   listings that are active and have an image. No row is deleted.
-4. Ranks approved matches first in the market: match level (2 = approved book
-   product, 1 = partial, 0 = same active ingredient only), then ranking score,
-   then newest. Patched in the flat list, inside each group box, and in the
-   group call.
-5. py_compile, restart the running backend process (same argv, same cwd, same
-   environment), then require the public market endpoint to answer 200 with
-   JSON within 60 seconds. Anything wrong -> restore both files, relaunch,
-   print ROLLED BACK.
-Safe to re-run.
+   listings that are active and have an image. No row is deleted. Re-running
+   is safe: nothing left to unpublish the second time.
+4. Ranks approved matches first in the market. The order is taken from the
+   match_level value the API itself returns for each product (serialized first,
+   then sorted), so it can never disagree with what the response shows.
+5. py_compile, restart the backend process that owns the API port (same argv,
+   same cwd, same environment), then require the public market endpoint to
+   answer 200 with JSON within 60 seconds. Anything wrong -> restore both
+   files, relaunch, print ROLLED BACK.
 """
 import os
 import sys
@@ -32,6 +31,7 @@ TS = time.strftime('%Y%m%d-%H%M%S')
 LOG = '/tmp/plant-restart.log'
 MARKET = 'https://api.altaharer.tech/api/v1/market/products?per_page=6'
 UA = 'okhttp/4.12.0'
+API_PORT = 5010
 
 
 def sh(cmd):
@@ -84,10 +84,38 @@ def environ_of(pid):
     return env or None
 
 
-def pick_pid(procs, app):
-    """The process to restart: same working directory first, then wsgi_prod,
-    then the root of a parent/child group so a worker is never the one killed."""
-    match = [p for p in procs if cwd_of(p) == app]
+def listening_ports():
+    """pid -> [ports] for every process listening on a TCP port."""
+    res = {}
+    for line in sh('ss -ltnp 2>/dev/null').splitlines():
+        if 'pid=' not in line:
+            continue
+        port = None
+        for tok in line.split():
+            if ':' in tok and tok.rsplit(':', 1)[-1].isdigit():
+                port = int(tok.rsplit(':', 1)[-1])
+                break
+        for chunk in line.split('pid=')[1:]:
+            digits = ''
+            for ch in chunk:
+                if ch.isdigit():
+                    digits += ch
+                else:
+                    break
+            if digits:
+                res.setdefault(int(digits), []).append(port)
+    return res
+
+
+def pick_pid(procs, app, ports):
+    """The process to restart: the one owning the API port first, then any
+    listening process, then the working directory, then wsgi_prod. Within a
+    match it takes the root of the group, so a worker is never restarted."""
+    match = [p for p in procs if API_PORT in (ports.get(p) or [])]
+    if not match:
+        match = [p for p in procs if p in ports]
+    if not match:
+        match = [p for p in procs if cwd_of(p) == app]
     if not match:
         match = [p for p in procs if 'wsgi_prod' in ' '.join(cmdline_of(p) or [])]
     if not match:
@@ -138,10 +166,12 @@ for pat in ('wsgi_prod', 'plant-venv', 'appn'):
         if pid not in procs:
             procs.append(pid)
 
+PORTS = listening_ports()
 print('processes seen: %s' % procs)
 for pid in procs:
-    print('  pid %d ppid=%s cwd=%s cmd=%s'
-          % (pid, ppid_of(pid), cwd_of(pid), ' '.join(cmdline_of(pid) or [])))
+    print('  pid %d ppid=%s ports=%s cwd=%s cmd=%s'
+          % (pid, ppid_of(pid), PORTS.get(pid) or '-', cwd_of(pid),
+             ' '.join(cmdline_of(pid) or [])))
 
 cands = []
 for pid in procs:
@@ -166,8 +196,7 @@ for c in cands:
 
 qualify = []
 for c in uniq:
-    exists = os.path.exists(c)
-    if not exists:
+    if not os.path.exists(c):
         print('CANDIDATE %s exists=False' % c)
         continue
     tbls = tables_of(c)
@@ -263,8 +292,6 @@ else:
             OFF = v
         elif sv in ('1', 'true', 't', 'yes', 'y', 'active', 'published', 'on'):
             ON = v
-    if OFF is None or ON is None:
-        OFF, ON = None, None
 
 print('active on=%r off=%r' % (ON, OFF))
 if ON is None or OFF is None:
@@ -287,7 +314,7 @@ if TOTAL < 2000:
           % (TABLE, TOTAL))
     sys.exit(1)
 
-PID = pick_pid(procs, APP)
+PID = pick_pid(procs, APP, PORTS)
 if not PID:
     print('STOP: found %s but no process I can tie to %s, nothing changed' % (DB, APP))
     sys.exit(1)
@@ -306,7 +333,7 @@ for f in (APPN, MODELS):
         sys.exit(1)
 
 print('APP    %s' % APP)
-print('PID    %d  %s' % (PID, ' '.join(CMDLINE)))
+print('PID    %d  ports=%s  %s' % (PID, PORTS.get(PID) or '-', ' '.join(CMDLINE)))
 print('env    %s' % ('captured %d vars from the running process' % len(ENV) if ENV else 'NOT captured'))
 
 # ---------------- 2. backups ----------------
@@ -322,13 +349,10 @@ print('ROLLBACK: cp -a %s %s; cp -a %s.bak-%s %s; cp -a %s.bak-%s %s; kill %d'
 # ---------------- 3. unpublish ----------------
 con = sqlite3.connect(DB)
 cur = con.cursor()
-sql = ('update "%s" set "%s"=? where "%s"=2 and "%s"=? and (%s)'
-       % (TABLE, ACTIVE, SELLER, ACTIVE, IMG_COND))
-cur.execute(sql, (OFF, ON))
+cur.execute('update "%s" set "%s"=? where "%s"=2 and "%s"=? and (%s)'
+            % (TABLE, ACTIVE, SELLER, ACTIVE, IMG_COND), (OFF, ON))
 con.commit()
 print('UNPUBLISHED %d' % cur.rowcount)
-cur.execute('select count(*) from "%s" where "%s"=2 and "%s"=? and (%s)'
-            % (TABLE, SELLER, ACTIVE, IMG_COND), (ON,))
 print('AFTER  rows total=%d seller2_active=%d seller2_visible=%d market_visible=%d'
       % (cur.execute('select count(*) from "%s"' % TABLE).fetchone()[0],
          cur.execute('select count(*) from "%s" where "%s"=2 and "%s"=?'
@@ -340,23 +364,63 @@ print('AFTER  rows total=%d seller2_active=%d seller2_visible=%d market_visible=
 con.close()
 
 # ---------------- 4. rank approved matches first ----------------
-KEY = "lambda p: (_lvl(p), p.ranking_score or 0.0, p.created_at or datetime.min)"
-
-A1 = """        total = q.count()
+A1 = """    else:
+        total = q.count()
         products = q.offset((page - 1) * per_page).limit(per_page).all()"""
-B1 = """        _r = q.limit(5000).all()
-        _r.sort(key=%s, reverse=True)
-        total = len(_r)
-        products = _r[(page - 1) * per_page: page * per_page]""" % KEY
+B1 = """    else:
+        # [RANK-MATCH] الترتيب على match_level بعد التحويل، لأنه القيمة اللي بيرجّعها الرد نفسه
+        _all = q.limit(5000).all()
+        _dist = _seller_distances(_all, lat, lng)
+        _best = _compute_best_per_master()
+        _items = [_market_item(p, _best, _dist.get(p.seller_id)) for p in _all]
+        _items.sort(key=lambda d: d.get('match_level') or 0, reverse=True)
+        total = len(_items)
+        return success({
+            'products': _items[(page - 1) * per_page: page * per_page],
+            'total': total,
+            'page': page,
+            'per_page': per_page,
+            'has_more': (page * per_page) < total,
+            'geo': {'location_received': lat is not None and lng is not None,
+                    'candidates_total': None, 'unlocated_total': None,
+                    'nearest_km': None},
+        })"""
 
 A2 = """    offers = q.order_by(
         Product.ranking_score.desc(), Product.created_at.desc()
-    ).all()"""
-B2 = """    offers = q.all()
-    offers.sort(key=%s, reverse=True)""" % KEY
+    ).all()
+    best_per_master = _compute_best_per_master()
 
-A3 = "    raw_groups = get_market_groups(products)"
-B3 = "    raw_groups = get_market_groups(products, key_fn=%s)" % KEY
+    return success({
+        'offers': [
+            _product_dict_public(
+                p, is_group_best=(best_per_master.get(p.master_id) == p.id)
+            )
+            for p in offers
+        ],
+        'total': len(offers),
+    })"""
+B2 = """    offers = q.order_by(
+        Product.ranking_score.desc(), Product.created_at.desc()
+    ).all()
+    best_per_master = _compute_best_per_master()
+    _items = [_market_item(p, best_per_master, None) for p in offers]
+    _items.sort(key=lambda d: d.get('match_level') or 0, reverse=True)
+
+    return success({
+        'offers': _items,
+        'total': len(_items),
+    })"""
+
+A3 = """    else:
+        boxes.sort(key=lambda b: (b['offers_count'], b['name'] or ''), reverse=True)"""
+B3 = """    else:
+        # [RANK-MATCH] صندوق فيه منتج معتمد يظهر فوق صندوق نفس المادة الفعالة بس
+        for b in boxes:
+            _ids = b.get('product_ids') or []
+            b['match_level'] = _lvl(by_id[_ids[0]]) if _ids and _ids[0] in by_id else 0
+        boxes.sort(key=lambda b: (b.get('match_level') or 0, b['offers_count'],
+                                  b['name'] or ''), reverse=True)"""
 
 A4 = "def _market_search_ranked(q, search, page, per_page):"
 B4 = """def _lvl(p):
@@ -374,6 +438,42 @@ B5 = "def get_market_groups(products=None, key_fn=None):"
 A6 = "        items.sort(key=lambda x: (x.ranking_score or 0.0), reverse=True)"
 B6 = "        items.sort(key=key_fn or (lambda x: (x.ranking_score or 0.0,)), reverse=True)"
 
+A7 = "    raw_groups = get_market_groups(products)"
+B7 = ("    raw_groups = get_market_groups(products, key_fn=lambda p: (\n"
+      "        _lvl(p), p.ranking_score or 0.0, p.created_at or datetime.min))")
+
+
+# The previous version of this script left its own text in these three places.
+# Undo them first so the anchors below always match, whether the file is
+# untouched or still carries the earlier edit.
+ORIG_A1 = """    else:
+        total = q.count()
+        products = q.offset((page - 1) * per_page).limit(per_page).all()"""
+V1_A1 = """    else:
+        _r = q.limit(5000).all()
+        _r.sort(key=lambda p: (_lvl(p), p.ranking_score or 0.0, p.created_at or datetime.min), reverse=True)
+        total = len(_r)
+        products = _r[(page - 1) * per_page: page * per_page]"""
+ORIG_A2 = """    offers = q.order_by(
+        Product.ranking_score.desc(), Product.created_at.desc()
+    ).all()"""
+V1_A2 = """    offers = q.all()
+    offers.sort(key=lambda p: (_lvl(p), p.ranking_score or 0.0, p.created_at or datetime.min), reverse=True)"""
+ORIG_A7 = "    raw_groups = get_market_groups(products)"
+V1_A7 = ("    raw_groups = get_market_groups(products, key_fn=lambda p: "
+         "(_lvl(p), p.ranking_score or 0.0, p.created_at or datetime.min))")
+
+
+def revert(path, pairs):
+    text = open(path, encoding='utf-8').read()
+    n = 0
+    for old, new in pairs:
+        if old in text:
+            text = text.replace(old, new, 1)
+            n += 1
+    open(path, 'w', encoding='utf-8').write(text)
+    print('reverted %s (%d earlier change(s))' % (path, n))
+
 
 def patch(path, pairs):
     text = open(path, encoding='utf-8').read()
@@ -382,7 +482,7 @@ def patch(path, pairs):
         if new in text:
             continue
         if old not in text:
-            print('PATCH FAILED in %s' % path)
+            print('PATCH FAILED in %s: anchor not found' % path)
             return False
         text = text.replace(old, new, 1)
         changed += 1
@@ -396,7 +496,9 @@ def restore_code():
     shutil.copy2(MODELS + '.bak-' + TS, MODELS)
 
 
-if not (patch(APPN, [(A1, B1), (A2, B2), (A3, B3), (A4, B4)])
+revert(APPN, [(V1_A1, ORIG_A1), (V1_A2, ORIG_A2), (V1_A7, ORIG_A7)])
+
+if not (patch(APPN, [(A1, B1), (A2, B2), (A3, B3), (A4, B4), (A7, B7)])
         and patch(MODELS, [(A5, B5), (A6, B6)])):
     restore_code()
     print('files restored, nothing restarted')
@@ -456,13 +558,22 @@ def wait_healthy(seconds=60):
     return last
 
 
+def kill_tree(pid):
+    kids = [p for p in procs if p != pid and ppid_of(p) == pid]
+    stop(pid)
+    for k in kids:
+        stop(k)
+
+
 print('stopping pid %d' % PID)
-stop(PID)
+kill_tree(PID)
 NEWPID = launch()
 code, data, body = wait_healthy()
+alive = os.path.exists('/proc/%d' % NEWPID)
 
-if code != '200' or not isinstance(data, dict):
-    print('MARKET CHECK FAILED code=%s body=%s' % (code, body[:300]))
+if code != '200' or not isinstance(data, dict) or not alive:
+    print('MARKET CHECK FAILED code=%s relaunched_alive=%s body=%s'
+          % (code, alive, body[:300]))
     restore_code()
     stop(NEWPID)
     NEWPID = launch()
@@ -472,7 +583,12 @@ if code != '200' or not isinstance(data, dict):
     print('the ROLLBACK line above restores it too.')
     sys.exit(1)
 
+print('relaunched pid %d alive=%s' % (NEWPID, alive))
 print('market total=%s' % data.get('total'))
+LV = [p.get('match_level') or 0 for p in data.get('products', [])]
 print('ORDER (id,level,price) %s' % [(p.get('id'), p.get('match_level'), p.get('price'))
                                      for p in data.get('products', [])])
+print('level sequence %s -> %s'
+      % (LV, 'non-increasing (good)' if all(LV[i] >= LV[i + 1] for i in range(len(LV) - 1))
+         else 'NOT SORTED'))
 print('DONE')

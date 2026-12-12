@@ -56,6 +56,19 @@ def cmdline_of(pid):
     return parts or None
 
 
+def environ_of(pid):
+    try:
+        raw = open('/proc/%d/environ' % pid, 'rb').read()
+    except Exception:
+        return None
+    env = {}
+    for item in raw.split(b'\0'):
+        if b'=' in item:
+            k, v = item.split(b'=', 1)
+            env[k.decode('utf-8', 'replace')] = v.decode('utf-8', 'replace')
+    return env or None
+
+
 def db_open_by(pid):
     out = sh('ls -l /proc/%d/fd 2>/dev/null' % pid)
     for line in out.splitlines():
@@ -108,6 +121,7 @@ if not PID:
     sys.exit(1)
 
 CMDLINE = cmdline_of(PID)
+ENV = environ_of(PID)
 if not CMDLINE:
     print('STOP: cannot read the command line of pid %d, nothing changed' % PID)
     sys.exit(1)
@@ -122,6 +136,7 @@ for f in (APPN, MODELS):
 print('APP    %s' % APP)
 print('DB     %s (%d products)' % (DB, product_count(DB)))
 print('PID    %d  %s' % (PID, ' '.join(CMDLINE)))
+print('env    %s' % ('captured %d vars from the running process' % len(ENV) if ENV else 'NOT captured'))
 
 # ---------------- 2. backups ----------------
 BAK = DB + '.bak-' + TS
@@ -262,7 +277,7 @@ def stop(pid):
 
 def launch():
     log = open(LOG, 'ab')
-    p = subprocess.Popen(CMDLINE, cwd=APP, stdout=log, stderr=log,
+    p = subprocess.Popen(CMDLINE, cwd=APP, env=ENV, stdout=log, stderr=log,
                          stdin=subprocess.DEVNULL, start_new_session=True)
     print('relaunched pid %d: %s' % (p.pid, ' '.join(CMDLINE)))
     return p.pid

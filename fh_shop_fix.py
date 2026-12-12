@@ -40,11 +40,22 @@ def pids_for(pattern):
     return [int(x) for x in out.split() if x.isdigit()]
 
 
-def cwd_of(pid):
+def ppid_of(pid):
     try:
-        return os.readlink('/proc/%d/cwd' % pid)
+        st = open('/proc/%d/stat' % pid).read()
+        return int(st.rsplit(')', 1)[1].split()[1])
     except Exception:
         return None
+
+
+def cwd_of(pid):
+    try:
+        c = os.readlink('/proc/%d/cwd' % pid)
+    except Exception:
+        return None
+    if c.endswith(' (deleted)'):
+        c = c[:-10]
+    return c
 
 
 def cmdline_of(pid):
@@ -69,14 +80,6 @@ def environ_of(pid):
     return env or None
 
 
-def db_open_by(pid):
-    out = sh('ls -l /proc/%d/fd 2>/dev/null' % pid)
-    for line in out.splitlines():
-        if 'plant_disease.db' in line and '->' in line:
-            return line.split('->')[-1].strip()
-    return None
-
-
 def product_count(db):
     try:
         con = sqlite3.connect('file:%s?mode=ro' % db, uri=True)
@@ -87,6 +90,20 @@ def product_count(db):
         return -1
 
 
+def pick_pid(procs, app):
+    """The process to restart: same working directory first, then wsgi_prod,
+    then the root of a parent/child group so a worker is never the one killed."""
+    match = [p for p in procs if cwd_of(p) == app]
+    if not match:
+        match = [p for p in procs if 'wsgi_prod' in ' '.join(cmdline_of(p) or [])]
+    if not match:
+        return None
+    match.sort()
+    parents = set(match)
+    roots = [p for p in match if ppid_of(p) not in parents]
+    return (roots or match)[0]
+
+
 # ---------------- 1. find the app, its process and its database ----------------
 procs = []
 for pat in ('wsgi_prod', 'plant-venv', 'appn'):
@@ -94,30 +111,62 @@ for pat in ('wsgi_prod', 'plant-venv', 'appn'):
         if pid not in procs:
             procs.append(pid)
 
-APP = DB = PID = None
+print('processes seen: %s' % procs)
 for pid in procs:
-    d = db_open_by(pid)
-    if d and os.path.exists(d) and product_count(d) > 2000:
-        APP, DB, PID = cwd_of(pid), d, pid
-        break
+    print('  pid %d ppid=%s cwd=%s cmd=%s'
+          % (pid, ppid_of(pid), cwd_of(pid), ' '.join(cmdline_of(pid) or [])))
 
-if not DB:
-    cands = [cwd_of(p) for p in procs] + ['/home/hussein/plant-disease/backend']
-    for a in cands:
-        d = os.path.join(a or '/x', 'plant_disease.db')
-        if os.path.exists(d) and product_count(d) > 2000:
-            APP, DB = a, d
-            if not PID and procs:
-                PID = procs[0]
-            break
+cands = []
+for pid in procs:
+    c = cwd_of(pid)
+    if c:
+        cands.append(os.path.join(c, 'plant_disease.db'))
+cands.append('/home/hussein/plant-disease/backend/plant_disease.db')
+found = sh("find /home/hussein -maxdepth 4 -name 'plant_disease.db' "
+           "-not -path '*replaced*' -not -path '*/old/*' -not -path '*/v3/*' 2>/dev/null")
+for line in found.splitlines():
+    if line.strip():
+        cands.append(line.strip())
 
-if not DB or not APP:
-    print('STOP: could not find the app database, nothing changed')
-    print('processes seen: %s' % procs)
+seen = set()
+uniq = []
+for c in cands:
+    r = os.path.realpath(c) if c else c
+    if r in seen:
+        continue
+    seen.add(r)
+    uniq.append(c)
+
+qualify = []
+for c in uniq:
+    exists = os.path.exists(c)
+    n = product_count(c) if exists else -1
+    size = os.path.getsize(c) if exists else 0
+    mt = os.path.getmtime(c) if exists else 0
+    print('CANDIDATE %s exists=%s size=%d mtime=%s products=%d'
+          % (c, exists, size,
+             time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(mt)) if exists else '-', n))
+    if exists and n > 2000:
+        qualify.append((mt, c, n))
+
+if not qualify:
+    print('STOP: no candidate database holds more than 2000 products, nothing changed')
     sys.exit(1)
 
+qualify.sort(reverse=True)
+if len(qualify) > 1:
+    print('WARNING: %d databases qualify, taking the newest mtime: %s'
+          % (len(qualify), qualify[0][1]))
+    for mt, c, n in qualify:
+        print('  qualifies %s products=%d mtime=%s'
+              % (c, n, time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(mt))))
+
+DB = qualify[0][1]
+APP = os.path.dirname(DB)
+
+PID = pick_pid(procs, APP)
 if not PID:
-    print('STOP: found %s but no running wsgi_prod process to restart, nothing changed' % DB)
+    print('STOP: found %s but no process I can tie to %s, nothing changed' % (DB, APP))
     sys.exit(1)
 
 CMDLINE = cmdline_of(PID)
